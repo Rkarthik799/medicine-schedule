@@ -4,6 +4,10 @@
   "engines": {
     "node": "20"
   },
+  "scripts": {
+    "lint": "npx --yes eslint@9 index.js scheduling.js test",
+    "test": "node --test"
+  },
   "dependencies": {
     "firebase-admin": "^11.10.1",
     "firebase-functions": "^4.4.0",

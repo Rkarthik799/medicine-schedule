@@ -1,5 +1,7 @@
 {
   "projects": {
-    "default": "medicine-schedule-c5f69"
-  }
+    "default": "medicine-scheduler-fa6d3"
+  },
+  "targets": {},
+  "etags": {}
 }

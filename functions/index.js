@@ -1,226 +1,269 @@
-const functions = require('firebase-functions');
-const admin = require('firebase-admin');
+'use strict';
 
-admin.initializeApp();
-const db = admin.firestore();
+const crypto = require('node:crypto');
+const {initializeApp} = require('firebase-admin/app');
+const {getFirestore, FieldValue, Timestamp} = require('firebase-admin/firestore');
+const {getMessaging} = require('firebase-admin/messaging');
+const {logger} = require('firebase-functions');
+const {onDocumentWritten} = require('firebase-functions/v2/firestore');
+const {onSchedule} = require('firebase-functions/v2/scheduler');
+const {
+  advanceRun,
+  buildScheduleSlots,
+  nextRunAfter,
+  occurrenceKey,
+  resolveTimezone,
+} = require('./scheduling');
 
-// Helper: compute next scheduled dates for a medicine
-function computeScheduledDates(data, now) {
-  const results = [];
-  const times = data.times || [];
-  const isDaily = data.isDaily !== false; // default true
-  const weekDays = data.weekDays || []; // [1..7] Mon=1
+initializeApp();
+const db = getFirestore();
+const messaging = getMessaging();
+const schedules = db.collection('notification_schedules');
+const fieldValue = FieldValue;
+const timestamp = Timestamp;
 
-  if (isDaily) {
-    // schedule next 7 days for each time
-    for (let d = 0; d < 7; d++) {
-      const day = new Date(now);
-      day.setDate(now.getDate() + d);
-      times.forEach((t) => {
-        const scheduled = new Date(day.getFullYear(), day.getMonth(), day.getDate(), t.hour, t.minute, 0);
-        if (scheduled > now) results.push(scheduled);
-      });
-    }
-  } else {
-    // weekly: schedule next 4 occurrences for selected weekdays
-    for (let k = 0; k < 28; k++) {
-      const day = new Date(now);
-      day.setDate(now.getDate() + k);
-      const weekday = day.getDay(); // 0 Sun .. 6 Sat
-      const weekday1 = weekday === 0 ? 7 : weekday; // convert to 1..7
-      if (weekDays.includes(weekday1)) {
-        times.forEach((t) => {
-          const scheduled = new Date(day.getFullYear(), day.getMonth(), day.getDate(), t.hour, t.minute, 0);
-          if (scheduled > now) results.push(scheduled);
-        });
-      }
-    }
+const DUE_BATCH_SIZE = 100;
+const LEASE_MILLISECONDS = 50 * 1000;
+const MESSAGE_TTL_MILLISECONDS = 55 * 1000;
+const INVALID_TOKEN_CODES = new Set([
+  'messaging/invalid-registration-token',
+  'messaging/registration-token-not-registered',
+]);
+
+async function synchronizeMedicineSchedules(change, context) {
+  const {uid, mid} = context.params;
+  const sourcePath = `users/${uid}/medicines/${mid}`;
+  const existing = await schedules.where('sourcePath', '==', sourcePath).get();
+  const after = change.after.exists ? change.after.data() : null;
+  const batch = db.batch();
+
+  if (!after) {
+    existing.docs.forEach((doc) => batch.delete(doc.ref));
+    await batch.commit();
+    return null;
   }
 
-  // sort and return
-  results.sort((a, b) => a - b);
-  return results;
-}
-
-// Create jobs for a medicine id (clears any existing jobs for that medicine first)
-async function createJobsForMedicine(uid, mid, data) {
+  const user = (await db.doc(`users/${uid}`).get()).data() || {};
+  const timezone = resolveTimezone(after, user);
+  const slots = buildScheduleSlots(uid, mid, after, timezone);
+  const desiredIds = new Set(slots.map((slot) => slot.id));
   const now = new Date();
-  const dates = computeScheduledDates(data, now);
 
-  // remove existing jobs for this medicine
-  const existing = await db.collection('notification_jobs').where('medicineId', '==', mid).get();
-  const batchDel = db.batch();
-  existing.forEach((d) => batchDel.delete(d.ref));
-  await batchDel.commit();
+  existing.docs
+    .filter((doc) => !desiredIds.has(doc.id))
+    .forEach((doc) => batch.delete(doc.ref));
 
-  // If the client provided a jobBaseId we will derive deterministic notification IDs
-  const jobBaseId = data.jobBaseId || null;
-
-  const batch = db.batch();
-  console.log("Medicine:", data.name);
-console.log("Times:", data.times);
-console.log("Generated Dates:");
-dates.forEach(d => console.log(d.toISOString()));
-  dates.forEach((scheduled) => {
-    // compute a deterministic integer notificationId when jobBaseId exists
-    let notificationId = null;
-    if (jobBaseId) {
-      // compute a simple stable 32-bit id from jobBaseId + scheduled millis
-      let base = 0;
-      for (let i = 0; i < jobBaseId.length; i++) {
-        base = (base * 31 + jobBaseId.charCodeAt(i)) & 0x7fffffff;
-      }
-      const millis = scheduled.getTime();
-      notificationId = (base ^ (millis & 0xffffffff)) & 0x7fffffff;
-    }
-
-    const docId = notificationId ? String(notificationId) : undefined;
-    const jobRef = docId ? db.collection('notification_jobs').doc(docId) : db.collection('notification_jobs').doc();
-    batch.set(jobRef, {
+  slots.forEach((slot) => {
+    const nextRunAt = nextRunAfter(slot, now);
+    batch.set(schedules.doc(slot.id), {
+      active: true,
       uid,
       medicineId: mid,
-      title: `Time to take your medicine 💊`,
-      body: `Medicine: ${data.name} Dosage: ${data.dosage || ''}`,
-      scheduledAt: admin.firestore.Timestamp.fromDate(scheduled),
-      notificationId: notificationId,
-      sent: false,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      sourcePath,
+      timezone: slot.timezone,
+      time: slot.time,
+      recurrence: slot.recurrence,
+      notificationId: slot.notificationId,
+      medicineName: String(after.name || ''),
+      dosage: String(after.dosage || ''),
+      nextRunAt: timestamp.fromDate(nextRunAt),
+      updatedAt: fieldValue.serverTimestamp(),
+      leaseId: fieldValue.delete(),
+      leaseUntil: fieldValue.delete(),
+    }, {merge: true});
+  });
+
+  await batch.commit();
+  return null;
+}
+
+exports.synchronizeMedicineSchedules = onDocumentWritten(
+  'users/{uid}/medicines/{mid}',
+  async (event) => synchronizeMedicineSchedules(event.data, event),
+);
+
+async function claimSchedule(ref, now) {
+  const leaseId = crypto.randomUUID();
+  return db.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(ref);
+    if (!snapshot.exists) {return null;}
+    const schedule = snapshot.data();
+    const nextRunAt = schedule.nextRunAt && schedule.nextRunAt.toDate();
+    const leaseUntil = schedule.leaseUntil && schedule.leaseUntil.toDate();
+    if (
+      schedule.active !== true ||
+      !nextRunAt ||
+      nextRunAt.getTime() > now.getTime() ||
+      (leaseUntil && leaseUntil.getTime() > now.getTime())
+    ) {
+      return null;
+    }
+
+    const key = occurrenceKey(snapshot.id, nextRunAt);
+    const slot = {
+      timezone: schedule.timezone,
+      time: schedule.time,
+      recurrence: schedule.recurrence,
+    };
+    if (schedule.lastCompletedOccurrenceKey === key) {
+      const following = advanceRun(slot, nextRunAt, now);
+      transaction.update(ref, {
+        nextRunAt: timestamp.fromDate(following),
+        leaseId: fieldValue.delete(),
+        leaseUntil: fieldValue.delete(),
+      });
+      return null;
+    }
+
+    transaction.update(ref, {
+      leaseId,
+      leaseUntil: timestamp.fromMillis(now.getTime() + LEASE_MILLISECONDS),
+      claimedOccurrenceKey: key,
+      lastAttemptAt: fieldValue.serverTimestamp(),
+      attemptCount: fieldValue.increment(1),
+    });
+    return {...schedule, id: snapshot.id, leaseId, occurrenceKey: key, nextRunAt};
+  });
+}
+
+async function finishOccurrence(ref, claim, outcome, now) {
+  await db.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(ref);
+    if (!snapshot.exists || snapshot.get('leaseId') !== claim.leaseId) {return;}
+    const current = snapshot.data();
+    const following = advanceRun({
+      timezone: current.timezone,
+      time: current.time,
+      recurrence: current.recurrence,
+    }, claim.nextRunAt, now);
+    transaction.update(ref, {
+      nextRunAt: timestamp.fromDate(following),
+      lastCompletedOccurrenceKey: claim.occurrenceKey,
+      lastOutcome: outcome,
+      lastCompletedAt: fieldValue.serverTimestamp(),
+      leaseId: fieldValue.delete(),
+      leaseUntil: fieldValue.delete(),
+      lastError: fieldValue.delete(),
     });
   });
+}
+
+async function releaseForRetry(ref, claim, error) {
+  await db.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(ref);
+    if (!snapshot.exists || snapshot.get('leaseId') !== claim.leaseId) {return;}
+    transaction.update(ref, {
+      leaseId: fieldValue.delete(),
+      leaseUntil: fieldValue.delete(),
+      lastOutcome: 'transient_error',
+      lastError: String(error).slice(0, 1000),
+    });
+  });
+}
+
+async function loadTokens(uid) {
+  const snapshot = await db
+    .collection('users').doc(uid).collection('fcmTokens').get();
+  return snapshot.docs.map((doc) => ({
+    ref: doc.ref,
+    token: String(doc.get('token') || doc.id),
+  })).filter(({token}) => token.length > 0);
+}
+
+async function pruneInvalidTokens(tokenRecords, responses) {
+  const invalidRefs = [];
+  responses.forEach((response, index) => {
+    const code = response.error && response.error.code;
+    if (!response.success && INVALID_TOKEN_CODES.has(code)) {
+      invalidRefs.push(tokenRecords[index].ref);
+    }
+  });
+  if (invalidRefs.length === 0) {return;}
+  const batch = db.batch();
+  invalidRefs.forEach((ref) => batch.delete(ref));
   await batch.commit();
 }
 
-// When a medicine doc is created, enqueue jobs
-exports.enqueueMedicine = functions.firestore
-  .document('users/{uid}/medicines/{mid}')
-  .onCreate(async (snap, ctx) => {
-    const data = snap.data();
-    const uid = ctx.params.uid;
-    if (!data) return null;
-    await createJobsForMedicine(uid, ctx.params.mid, data);
-    return null;
-  });
+async function deliverClaim(ref, claim) {
+  const tokenRecords = await loadTokens(claim.uid);
+  if (tokenRecords.length === 0) {
+    await finishOccurrence(ref, claim, 'no_tokens', new Date());
+    return;
+  }
 
-// When a medicine doc is updated, recreate jobs
-exports.updateMedicineJobs = functions.firestore
-  .document('users/{uid}/medicines/{mid}')
-  .onUpdate(async (change, ctx) => {
-    const before = change.before.data();
-    const after = change.after.data();
-    const uid = ctx.params.uid;
-    if (!after) return null;
-    // If times or recurrence changed, recreate jobs
-    await createJobsForMedicine(uid, ctx.params.mid, after);
-    return null;
-  });
+  const ttlSeconds = Math.floor(MESSAGE_TTL_MILLISECONDS / 1000);
+  const message = {
+    tokens: tokenRecords.map(({token}) => token),
+    data: {
+      type: 'medicine_reminder',
+      notificationId: String(claim.notificationId),
+      occurrenceId: claim.occurrenceKey,
+      medicineId: String(claim.medicineId),
+      medicineName: String(claim.medicineName || 'Medicine'),
+      dosage: String(claim.dosage || ''),
+      hour: String(claim.time.hour),
+      minute: String(claim.time.minute),
+      timeZone: String(claim.timezone),
+      weekDay: claim.recurrence.type === 'weekly' ?
+        String(claim.recurrence.weekDays[0]) :
+        '',
+      scheduleId: claim.id,
+      scheduledAt: claim.nextRunAt.toISOString(),
+      title: 'Time to take your medicine 💊',
+      body: `Medicine: ${claim.medicineName} Dosage: ${claim.dosage}`,
+    },
+    android: {
+      priority: 'high',
+      ttl: MESSAGE_TTL_MILLISECONDS,
+    },
+    apns: {
+      headers: {
+        'apns-push-type': 'background',
+        'apns-expiration': String(Math.floor(Date.now() / 1000) + ttlSeconds),
+        'apns-priority': '5',
+      },
+      payload: {aps: {'content-available': 1}},
+    },
+  };
 
-// When a medicine doc is deleted, remove jobs
-exports.deleteMedicineJobs = functions.firestore
-  .document('users/{uid}/medicines/{mid}')
-  .onDelete(async (snap, ctx) => {
-    const mid = ctx.params.mid;
-    const jobs = await db.collection('notification_jobs').where('medicineId', '==', mid).get();
-    const batch = db.batch();
-    jobs.forEach((d) => batch.delete(d.ref));
-    await batch.commit();
-    return null;
-  });
-
-// Scheduled function runs every minute and sends due notifications
-exports.sendScheduledNotifications = functions.pubsub
-  .schedule('every 1 minutes')
-  .onRun(async (context) => {
-    const now = admin.firestore.Timestamp.now();
-    const jobsSnap = await db
-  .collection("notification_jobs")
-  .where("sent", "==", false)
-  .get();
-
-console.log("Current Time:", now.toDate());
-
-jobsSnap.forEach((doc) => {
-  const job = doc.data();
-
-  console.log({
-    id: doc.id,
-    scheduledAt: job.scheduledAt.toDate().toISOString(),
-    due: job.scheduledAt.toDate() <= now.toDate(),
-  });
-});
-console.log("Current Time:", now.toDate().toISOString());
-console.log("Jobs Found:", jobsSnap.size);
-
-jobsSnap.forEach((doc) => {
-  console.log("Job Data:", doc.data());
-});
-    if (jobsSnap.empty) return null;
-
-    const tokensCache = {};
-    const batch = db.batch();
-
-    for (const jobDoc of jobsSnap.docs) {
-      const job = jobDoc.data();
-      const uid = job.uid;
-
-      // Expect client to store FCM tokens at users/{uid}/fcmTokens/{tokenId}
-      if (!tokensCache[uid]) {
-        const tokensSnap = await db.collection('users').doc(uid).collection('fcmTokens').get();
-        tokensCache[uid] = tokensSnap.docs.map(d => d.id);
-      }
-
-      const tokens = tokensCache[uid] || [];
-      console.log("User UID:", uid);
-console.log("FCM Tokens:", tokens);
-      if (tokens.length === 0) {
-        // mark as sent to avoid infinite retries, or you can keep it
-        batch.update(jobDoc.ref, { sent: true, sentAt: admin.firestore.FieldValue.serverTimestamp(), note: 'no_tokens' });
-        continue;
-      }
-
-      // Add TTL so messages survive device offline window (e.g., 24 hours)
-      const ttlSeconds = 24 * 60 * 60; // 1 day
-      const apnsExpiration = Math.floor(Date.now() / 1000) + ttlSeconds;
-
-      const message = {
-        notification: {
-          title: job.title,
-          body: job.body,
-        },
-        data: {
-          notificationId: job.notificationId ? String(job.notificationId) : '',
-          medicineId: job.medicineId || '',
-          scheduledAt: job.scheduledAt ? job.scheduledAt.toDate().toISOString() : '',
-        },
-        tokens: tokens,
-        android: {
-          ttl: `${ttlSeconds}s`,
-          priority: 'high',
-          notification: {
-            // match the app channel id
-            channelId: 'medicine_channel_v2',
-          },
-        },
-        apns: {
-          headers: {
-            // APNs expiration expects a unix epoch timestamp (seconds)
-            'apns-expiration': String(apnsExpiration),
-          },
-        },
-      };
-
-      try {
-        const response = await admin.messaging().sendMulticast(message);
-
-console.log("FCM Success:", response.successCount);
-console.log("FCM Failed:", response.failureCount);
-        batch.update(jobDoc.ref, { sent: true, sentAt: admin.firestore.FieldValue.serverTimestamp() });
-      } catch (err) {
-        console.error('FCM send error', err);
-        // keep job unsent for retry or mark with error
-        batch.update(jobDoc.ref, { error: String(err), lastAttempt: admin.firestore.FieldValue.serverTimestamp() });
-      }
+  try {
+    const response = await messaging.sendEachForMulticast(message);
+    await pruneInvalidTokens(tokenRecords, response.responses);
+    const transientFailures = response.responses.filter((result) =>
+      !result.success &&
+      !INVALID_TOKEN_CODES.has(result.error && result.error.code),
+    ).length;
+    if (response.successCount === 0 && transientFailures > 0) {
+      await releaseForRetry(ref, claim, 'All usable token sends failed');
+      return;
     }
+    const outcome = response.successCount > 0 ? 'sent' : 'invalid_tokens';
+    await finishOccurrence(ref, claim, outcome, new Date());
+  } catch (error) {
+    logger.error('FCM multicast failed', {
+      scheduleId: claim.id,
+      error: String(error),
+    });
+    await releaseForRetry(ref, claim, error);
+  }
+}
 
-    await batch.commit();
-    return null;
-  });
+exports.sendScheduledNotifications = onSchedule(
+  'every 1 minutes',
+  async () => {
+    const now = new Date();
+    const due = await schedules
+      .where('active', '==', true)
+      .where('nextRunAt', '<=', timestamp.fromDate(now))
+      .orderBy('nextRunAt')
+      .limit(DUE_BATCH_SIZE)
+      .get();
+
+    const claims = await Promise.all(
+      due.docs.map(async (doc) => ({ref: doc.ref, claim: await claimSchedule(doc.ref, now)})),
+    );
+    await Promise.all(
+      claims.filter(({claim}) => claim).map(({ref, claim}) => deliverClaim(ref, claim)),
+    );
+  },
+);

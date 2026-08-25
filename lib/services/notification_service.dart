@@ -1,232 +1,305 @@
-import 'package:flutter/widgets.dart';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_timezone/flutter_timezone.dart';
+import 'package:medicine_schedule/models/medicine.dart';
+import 'package:medicine_schedule/services/alarm_preferences.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:timezone/data/latest.dart' as tz;
 import 'package:timezone/timezone.dart' as tz;
-import 'package:android_alarm_manager_plus/android_alarm_manager_plus.dart';
-
-@pragma('vm:entry-point')
-Future<void> _alarmCallback(int id, Map<String, dynamic> params) async {
-  print("🔥🔥🔥 ALARM CALLBACK EXECUTED 🔥🔥🔥");
-  WidgetsFlutterBinding.ensureInitialized();
-  final notificationService = NotificationService();
-  await notificationService.initNotification();
-  final notificationId = params['id'] as int;
-
-  // Check whether FCM already delivered this notification
-  final alreadyDelivered = await notificationService
-      .wasNotificationDeliveredByFCM(notificationId);
-
-  if (alreadyDelivered) {
-    print("✅ FCM already delivered. Skipping local notification.");
-    return;
-  }
-
-  await notificationService._showInstantNotification(
-    id: notificationId,
-    title: params['title'] as String? ?? '',
-    body: params['body'] as String? ?? '',
-  );
-}
 
 class NotificationService {
-  static final NotificationService _notificationService =
-      NotificationService._internal();
+  NotificationService._();
 
-  factory NotificationService() => _notificationService;
+  static final NotificationService instance = NotificationService._();
+  factory NotificationService() => instance;
 
-  NotificationService._internal();
+  static const fallbackDelay = Duration(seconds: 60);
+  static const _channelId = 'medicine_channel_v3';
+  static const _receiptPrefix = 'notification_receipt_';
 
-  final FlutterLocalNotificationsPlugin flutterLocalNotificationsPlugin =
+  final FlutterLocalNotificationsPlugin _plugin =
       FlutterLocalNotificationsPlugin();
+  bool _initialized = false;
 
-  /// Initialize notifications
   Future<void> initNotification() async {
-    print('🟢 [NotificationService] Initializing notifications...');
+    if (_initialized) return;
 
-    const AndroidInitializationSettings initializationSettingsAndroid =
-        AndroidInitializationSettings('@mipmap/ic_launcher');
-
-    const InitializationSettings initializationSettings =
-        InitializationSettings(android: initializationSettingsAndroid);
-
-    await flutterLocalNotificationsPlugin.initialize(initializationSettings);
+    const settings = InitializationSettings(
+      android: AndroidInitializationSettings('@mipmap/ic_launcher'),
+      iOS: DarwinInitializationSettings(
+        requestAlertPermission: false,
+        requestBadgePermission: false,
+        requestSoundPermission: false,
+      ),
+    );
+    await _plugin.initialize(
+      settings,
+      onDidReceiveNotificationResponse: _onNotificationResponse,
+      onDidReceiveBackgroundNotificationResponse:
+          notificationTapBackgroundHandler,
+    );
     await _configureLocalTimeZone();
 
-    // ✅ Create custom notification channel
-    const AndroidNotificationChannel channel = AndroidNotificationChannel(
-      'medicine_channel_v2', // must match your notification channel ID
+    const channel = AndroidNotificationChannel(
+      _channelId,
       'Medicine Notifications',
       description: 'Reminders for taking medicines on time',
       importance: Importance.max,
-      playSound: true,
-      sound: RawResourceAndroidNotificationSound('medicine_alert'),
     );
+    await _plugin
+        .resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin
+        >()
+        ?.createNotificationChannel(channel);
+    _initialized = true;
+  }
 
-    final androidPlugin = flutterLocalNotificationsPlugin
+  Future<bool> requestPermissions() async {
+    final android = _plugin
         .resolvePlatformSpecificImplementation<
           AndroidFlutterLocalNotificationsPlugin
         >();
+    final notificationsAllowed =
+        await android?.requestNotificationsPermission() ?? true;
+    final exactAlarmsAllowed =
+        await android?.requestExactAlarmsPermission() ?? true;
 
-    await androidPlugin?.createNotificationChannel(channel);
-    print('📢 [NotificationService] Custom notification channel created.');
-
-    print('✅ [NotificationService] Initialization complete.');
+    final ios = _plugin
+        .resolvePlatformSpecificImplementation<
+          IOSFlutterLocalNotificationsPlugin
+        >();
+    final iosAllowed =
+        await ios?.requestPermissions(alert: true, badge: true, sound: true) ??
+        true;
+    return notificationsAllowed && exactAlarmsAllowed && iosAllowed;
   }
 
-  /// Configure timezone
   Future<void> _configureLocalTimeZone() async {
     tz.initializeTimeZones();
-
     try {
-      final timezoneInfo = await FlutterTimezone.getLocalTimezone();
-
-      print("🌍 Timezone: ${timezoneInfo.identifier}");
-
-      tz.setLocalLocation(tz.getLocation(timezoneInfo.identifier));
-    } catch (e) {
-      print("⚠️ Timezone Error: $e");
-
-      tz.setLocalLocation(tz.getLocation("Asia/Kolkata"));
+      final timezone = await FlutterTimezone.getLocalTimezone();
+      tz.setLocalLocation(tz.getLocation(timezone.identifier));
+    } catch (_) {
+      tz.setLocalLocation(tz.UTC);
     }
   }
 
-  /// 🔔 Schedule Notification Using Alarm Manager (works offline / app killed)
-  Future<void> scheduleExactAlarm({
-    required int id,
-    required String title,
-    required String body,
-    required DateTime scheduledDate,
-  }) async {
-    final duration = scheduledDate.difference(DateTime.now());
+  Future<String> currentTimeZone() async {
+    await _configureLocalTimeZone();
+    return tz.local.name;
+  }
 
-    print('🕒 [NotificationService] Scheduling alarm...');
-    print('🕒 [NotificationService] → ID: $id');
-    print('🕒 [NotificationService] → Title: $title');
-    print('🕒 [NotificationService] → Body: $body');
-    print('🕒 [NotificationService] → Scheduled for: $scheduledDate');
-    print('🕒 [NotificationService] → Duration until trigger: $duration');
-
-    if (duration.isNegative) {
-      print(
-        "⚠️ [NotificationService] Scheduled time already passed. Skipping notification.",
+  Future<void> scheduleMedicine(Medicine medicine) async {
+    await initNotification();
+    for (final slot in medicine.notificationSlots) {
+      await scheduleSlot(
+        medicineId: medicine.id,
+        medicineName: medicine.name,
+        dosage: medicine.dosage,
+        slot: slot,
+        timeZone: medicine.timeZone,
       );
-      return;
     }
+  }
 
-    await AndroidAlarmManager.oneShot(
-      duration,
-      id, // unique id
-      _alarmCallback, // callback when alarm fires
-      exact: true,
-      wakeup: true,
-      rescheduleOnReboot: true,
-      params: {"id": id, "title": title, "body": body},
+  Future<void> scheduleSlot({
+    required String medicineId,
+    required String medicineName,
+    required String dosage,
+    required MedicineNotificationSlot slot,
+    String? timeZone,
+  }) async {
+    await initNotification();
+    final location = _locationFor(timeZone);
+    final firstDue = nextOccurrence(slot, location: location);
+    final fallbackAt = firstDue.add(fallbackDelay);
+    final payload = jsonEncode({
+      'medicineId': medicineId,
+      'notificationId': slot.notificationId,
+    });
+    await _plugin.zonedSchedule(
+      slot.notificationId,
+      'Time to take your medicine',
+      'Medicine: $medicineName${dosage.isEmpty ? '' : ' • Dosage: $dosage'}',
+      fallbackAt,
+      _notificationDetails,
+      androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
+      uiLocalNotificationDateInterpretation:
+          UILocalNotificationDateInterpretation.absoluteTime,
+      matchDateTimeComponents: slot.isDaily
+          ? DateTimeComponents.time
+          : DateTimeComponents.dayOfWeekAndTime,
+      payload: payload,
+    );
+  }
+
+  tz.TZDateTime nextOccurrence(
+    MedicineNotificationSlot slot, {
+    tz.TZDateTime? after,
+    tz.Location? location,
+  }) {
+    final selectedLocation = location ?? after?.location ?? tz.local;
+    final now = after ?? tz.TZDateTime.now(selectedLocation);
+    var candidate = tz.TZDateTime(
+      selectedLocation,
+      now.year,
+      now.month,
+      now.day,
+      slot.hour,
+      slot.minute,
+    );
+    if (slot.weekDay != null) {
+      final daysUntil = (slot.weekDay! - candidate.weekday + 7) % 7;
+      candidate = tz.TZDateTime(
+        selectedLocation,
+        candidate.year,
+        candidate.month,
+        candidate.day + daysUntil,
+        slot.hour,
+        slot.minute,
+      );
+      if (!candidate.isAfter(now)) {
+        candidate = tz.TZDateTime(
+          selectedLocation,
+          candidate.year,
+          candidate.month,
+          candidate.day + 7,
+          slot.hour,
+          slot.minute,
+        );
+      }
+    } else if (!candidate.isAfter(now)) {
+      candidate = tz.TZDateTime(
+        selectedLocation,
+        candidate.year,
+        candidate.month,
+        candidate.day + 1,
+        slot.hour,
+        slot.minute,
+      );
+    }
+    return candidate;
+  }
+
+  Future<void> cancelMedicine(Medicine medicine) async {
+    for (final slot in medicine.notificationSlots) {
+      await _plugin.cancel(slot.notificationId);
+    }
+  }
+
+  Future<bool> deliverRemote(Map<String, dynamic> data) async {
+    await initNotification();
+    final notificationId = int.tryParse('${data['notificationId'] ?? ''}');
+    final occurrenceId = '${data['occurrenceId'] ?? ''}';
+    if (notificationId == null || occurrenceId.isEmpty) return false;
+    if (await _hasReceipt(occurrenceId)) return false;
+
+    await _saveReceipt(occurrenceId);
+    if (AlarmPreferences.instance.alarmMode == AlarmMode.alarm) {
+      return true;
+    }
+    await _plugin.cancel(notificationId);
+    await _plugin.show(
+      notificationId,
+      data['title'] as String? ?? 'Time to take your medicine',
+      data['body'] as String? ?? 'Your medicine is due now.',
+      _notificationDetails,
+      payload: jsonEncode(data),
     );
 
-    print("✅ [NotificationService] Alarm successfully scheduled.");
+    final hour = int.tryParse('${data['hour'] ?? ''}');
+    final minute = int.tryParse('${data['minute'] ?? ''}');
+    if (hour != null && minute != null) {
+      await scheduleSlot(
+        medicineId: data['medicineId'] as String? ?? '',
+        medicineName: data['medicineName'] as String? ?? 'Medicine',
+        dosage: data['dosage'] as String? ?? '',
+        slot: MedicineNotificationSlot(
+          notificationId: notificationId,
+          hour: hour,
+          minute: minute,
+          weekDay: int.tryParse('${data['weekDay'] ?? ''}'),
+        ),
+        timeZone: data['timeZone'] as String?,
+      );
+    }
+    return true;
   }
 
-  /// Show instant notification (includes debug + fallback)
-  Future<void> _showInstantNotification({
-    required int id,
-    required String title,
-    required String body,
-  }) async {
-    const String soundName =
-        'medicine_alert'; // file in res/raw (without extension)
-    const String channelId =
-        'medicine_channel_v2'; // change forces new sound config
+  Future<void> cancelAllNotifications() async {
+    await _plugin.cancelAll();
+  }
 
-    print('🔔 [NotificationService] → Showing notification');
-    print('🔔 [NotificationService] → ID: $id, Title: $title');
-    print('🔔 [NotificationService] → Attempting custom sound: $soundName');
+  Future<bool> _hasReceipt(String occurrenceId) async {
+    final prefs = await SharedPreferences.getInstance();
+    final deliveredAt = prefs.getInt('$_receiptPrefix$occurrenceId');
+    if (deliveredAt == null) return false;
+    return DateTime.now()
+            .difference(DateTime.fromMillisecondsSinceEpoch(deliveredAt))
+            .inHours <
+        48;
+  }
 
-    final androidDetails = AndroidNotificationDetails(
-      channelId,
+  Future<void> _saveReceipt(String occurrenceId) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(
+      '$_receiptPrefix$occurrenceId',
+      DateTime.now().millisecondsSinceEpoch,
+    );
+    final staleKeys = prefs
+        .getKeys()
+        .where((key) => key.startsWith(_receiptPrefix))
+        .where((key) {
+          final value = prefs.getInt(key);
+          return value == null ||
+              DateTime.now()
+                      .difference(DateTime.fromMillisecondsSinceEpoch(value))
+                      .inHours >=
+                  48;
+        })
+        .toList();
+    for (final key in staleKeys) {
+      await prefs.remove(key);
+    }
+  }
+
+  tz.Location _locationFor(String? identifier) {
+    if (identifier == null || identifier.isEmpty) return tz.local;
+    try {
+      return tz.getLocation(identifier);
+    } catch (_) {
+      return tz.local;
+    }
+  }
+
+  static const _notificationDetails = NotificationDetails(
+    android: AndroidNotificationDetails(
+      _channelId,
       'Medicine Notifications',
       channelDescription: 'Reminders for taking medicines on time',
       importance: Importance.max,
       priority: Priority.high,
-      playSound: true,
-      sound: RawResourceAndroidNotificationSound(soundName),
-      enableVibration: true,
-      ticker: 'Medicine Reminder',
-    );
+      category: AndroidNotificationCategory.reminder,
+    ),
+    iOS: DarwinNotificationDetails(
+      presentAlert: true,
+      presentBadge: true,
+      presentSound: true,
+    ),
+  );
 
-    final platformDetails = NotificationDetails(android: androidDetails);
-
-    try {
-      await flutterLocalNotificationsPlugin.show(
-        id,
-        title,
-        body,
-        platformDetails,
-      );
-      print(
-        '✅ [NotificationService] Notification shown with CUSTOM sound ($soundName).',
-      );
-    } catch (e) {
-      print('❌ [NotificationService] Error showing notification: $e');
-      print('⚠️ [NotificationService] Falling back to default sound...');
-
-      final fallbackAndroid = AndroidNotificationDetails(
-        channelId,
-        'Medicine Notifications',
-        channelDescription: 'Reminders for taking medicines on time',
-        importance: Importance.max,
-        priority: Priority.high,
-        playSound: false, // no sound fallback
-      );
-
-      final fallback = NotificationDetails(android: fallbackAndroid);
-
-      try {
-        await flutterLocalNotificationsPlugin.show(id, title, body, fallback);
-        print(
-          '✅ [NotificationService] Fallback notification shown (no sound).',
-        );
-      } catch (e2) {
-        print('❌ [NotificationService] Fallback failed too: $e2');
-      }
+  void _onNotificationResponse(NotificationResponse response) {
+    if (kDebugMode) {
+      debugPrint('Notification opened: ${response.payload}');
     }
   }
+}
 
-  /// Cancel a specific notification
-  Future<void> cancelNotification(int id) async {
-    print('🗑️ [NotificationService] Cancelling notification ID: $id');
-    await flutterLocalNotificationsPlugin.cancel(id);
-  }
-
-  /// Cancel scheduled Android alarm (android_alarm_manager_plus)
-  Future<void> cancelScheduledAlarm(int id) async {
-    try {
-      print('🗑️ [NotificationService] Cancelling scheduled alarm ID: $id');
-      await AndroidAlarmManager.cancel(id);
-    } catch (e) {
-      print('⚠️ [NotificationService] Error cancelling alarm $id: $e');
-    }
-  }
-
-  /// Cancel all notifications
-  Future<void> cancelAllNotifications() async {
-    print('🧹 [NotificationService] Cancelling ALL notifications');
-    await flutterLocalNotificationsPlugin.cancelAll();
-  }
-
-  Future<void> markAsDeliveredByFCM(int id) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool("fcm_$id", true);
-  }
-
-  Future<bool> wasNotificationDeliveredByFCM(int id) async {
-    final prefs = await SharedPreferences.getInstance();
-    return prefs.getBool("fcm_$id") ?? false;
-  }
-
-  Future<void> clearDeliveredFlag(int id) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove("fcm_$id");
+@pragma('vm:entry-point')
+void notificationTapBackgroundHandler(NotificationResponse response) {
+  if (kDebugMode) {
+    debugPrint('Background notification opened: ${response.payload}');
   }
 }

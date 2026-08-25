@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="alarm_channel_name">Medicine alarms</string>
+    <string name="alarm_channel_description">Urgent full-screen medicine reminders</string>
+    <string name="alarm_notification_text">It is time to take your medicine</string>
+    <string name="time_for_medicine">TIME FOR YOUR MEDICINE</string>
+    <string name="dosage_not_provided">Follow your prescribed dosage</string>
+    <string name="dismiss">Dismiss</string>
+    <string name="snooze">Snooze</string>
+    <string name="snooze_minutes">Snooze %1$d minutes</string>
+</resources>

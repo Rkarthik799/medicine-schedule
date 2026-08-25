@@ -1,15 +1,15 @@
 {
   "indexes": [
     {
-      "collectionGroup": "notification_jobs",
+      "collectionGroup": "notification_schedules",
       "queryScope": "COLLECTION",
       "fields": [
         {
-          "fieldPath": "sent",
+          "fieldPath": "active",
           "order": "ASCENDING"
         },
         {
-          "fieldPath": "scheduledAt",
+          "fieldPath": "nextRunAt",
           "order": "ASCENDING"
         }
       ]
